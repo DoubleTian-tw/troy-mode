@@ -18,8 +18,14 @@ npx troy-mode install --scope project -y
 # 只裝特定幾個 skill
 npx troy-mode install --skills troy-how,troy-why,troy-blast-radius -y
 
-# 檢查目前安裝與 symlink 狀態
-npx troy-mode status
+# 檢查目前安裝版本、狀態與 symlink 指向（會順便比對 npm 最新版）
+npx troy-mode@latest status
+
+# 只看版本比較（本機已安裝 vs npm 最新版）
+npx troy-mode@latest check
+
+# 依上次安裝設定（scope / mode / agents / skills）一鍵升級
+npx troy-mode@latest update
 
 # 安全移除（僅移除本套件管理的 troy-*，不動其他 skill）
 npx troy-mode uninstall
@@ -29,9 +35,11 @@ npx troy-mode uninstall
 
 - `--scope <global|project>`：安裝範圍（預設 `global`）
 - `--agents <list>`：`claude,codex,gemini` 逗號分隔（預設全部）
-- `--skills <list>`：指定要安裝的 skill（預設全部 15 個）
+- `--skills <list>`：指定要處理的 skill（預設全部 15 個）
 - `--mode <copy|link>`：`copy` 複製實體檔案（預設）；`link` 連回本機 repo 供開發同步
 - `--force`：遇到同名非 symlink 目錄時先備份再覆蓋
+- `--offline`：略過 npm 線上版本檢查
+- `--json`：以 JSON 格式輸出 `check` 結果
 - `--dry-run`：只預覽動作，不寫入檔案
 
 ### 2. Vercel Skills CLI
