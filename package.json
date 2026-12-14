@@ -8,7 +8,9 @@
   },
   "scripts": {
     "validate": "node scripts/validate.mjs",
-    "test": "node scripts/validate.mjs"
+    "test": "node scripts/validate.mjs",
+    "sync:rules": "node scripts/sync-rules.mjs",
+    "test:rules": "node --test scripts/test-rules.mjs"
   },
   "license": "MIT",
   "author": {
@@ -34,6 +36,8 @@
   ],
   "files": [
     "bin/",
+    "lib/",
+    "rules/",
     "skills/",
     "plugin.json",
     ".claude-plugin/",

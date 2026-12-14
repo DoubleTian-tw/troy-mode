@@ -6,6 +6,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { cleanupTempFiles, COMMANDS as RULES_COMMANDS, runRules } from '../lib/rules-sync.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -80,6 +81,7 @@ function printHelp(pkg) {
   uninstall   安全移除由本套件管理的 troy-* skills
   status      檢查目前安裝狀態與 symlink 指向
   list        列出內建的所有 troy-* skills
+  rules       （選用）把台灣繁中用語規則同步到 Agent 全域規則檔，預設僅預覽
 
 選項：
   --scope <global|project>   安裝範圍（預設：global）
@@ -92,12 +94,33 @@ function printHelp(pkg) {
   -h, --help                 顯示說明
   -v, --version              顯示版本
 
+rules 指令：
+  troy-mode rules <install|update|remove|restore|status> [選項]
+    install   首次新增管理區塊（只附加於檔尾，既有內容原樣保留）
+    update    只替換標記完整且未被手改的管理區塊
+    remove    只移除管理區塊
+    restore   從備份還原（還原前會先另存目前內容）
+    status    只檢查狀態
+  --target <list>            codex,claude,agy（agy 別名 gemini）；未指定時僅預覽全部
+  --path <file>              指定規則檔路徑，可重複（~ 會展開）
+  --apply                    確認預覽後實際寫入（必須明確指定 --target 或 --path）
+  --yes                      非互動環境確認套用；互動環境會詢問
+  --snapshot <id>            綁定預覽快照，檔案在預覽後有變動就中止
+  --follow-symlinks          明確同意跟隨符號連結並寫入其解析後的真實路徑
+  --allow-duplicates         已看過疑似既有詞表，仍同意新增管理區塊（不會合併）
+  --backup <file>            restore 指定備份檔（預設最新一份）
+  預設路徑：codex=$CODEX_HOME/AGENTS.md（否則 ~/.codex/AGENTS.md）、
+            claude=$CLAUDE_CONFIG_DIR/CLAUDE.md（否則 ~/.claude/CLAUDE.md）、
+            agy=~/.gemini/GEMINI.md
+
 範例：
   npx troy-mode
   npx troy-mode install --scope project --agents claude,codex -y
   npx troy-mode install --mode link -y
   npx troy-mode status
-  npx troy-mode uninstall --scope global -y`);
+  npx troy-mode uninstall --scope global -y
+  npx troy-mode rules install                       # 預覽全部目標，不寫入
+  npx troy-mode rules install --target claude --apply`);
 }
 
 function lstatSafe(targetPath) {
@@ -429,6 +452,55 @@ function runList(pkg) {
   }
 }
 
+async function confirmOnTty(question) {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return null;
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return /^y(es)?$/i.test((await rl.question(question)).trim());
+  } finally {
+    rl.close();
+  }
+}
+
+async function runRulesCommand(sub, values) {
+  if (!sub || !RULES_COMMANDS.includes(sub)) {
+    throw new Error(`用法：troy-mode rules <${RULES_COMMANDS.join('|')}> [--target codex,claude,agy] [--path <file>] [--apply]`);
+  }
+  const rulesPath = path.join(PKG_ROOT, 'rules', 'zh-TW.md');
+  const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  const onSigint = () => {
+    cleanupTempFiles();
+    process.exit(130);
+  };
+  process.once('SIGINT', onSigint);
+  try {
+    const result = await runRules(
+      sub,
+      {
+        targets: values.target ? parseCsvList(values.target) : [],
+        paths: values.path || [],
+        apply: values.apply,
+        yes: values.yes,
+        snapshot: values.snapshot,
+        followSymlinks: values['follow-symlinks'],
+        allowDuplicates: values['allow-duplicates'],
+        backup: values.backup,
+      },
+      {
+        env: process.env,
+        homedir: os.homedir(),
+        cwd: process.cwd(),
+        rulesText: fs.readFileSync(rulesPath, 'utf8'),
+        log: (line) => console.log(line),
+        confirm: interactive ? async (q) => confirmOnTty(q) : null,
+      }
+    );
+    if (result.exitCode) process.exitCode = result.exitCode;
+  } finally {
+    process.removeListener('SIGINT', onSigint);
+  }
+}
+
 async function main() {
   const pkg = readPkg();
   const { values, positionals } = parseArgs({
@@ -441,6 +513,13 @@ async function main() {
       force: { type: 'boolean', default: false },
       'dry-run': { type: 'boolean', default: false },
       yes: { type: 'boolean', short: 'y', default: false },
+      target: { type: 'string' },
+      path: { type: 'string', multiple: true },
+      apply: { type: 'boolean', default: false },
+      snapshot: { type: 'string' },
+      'follow-symlinks': { type: 'boolean', default: false },
+      'allow-duplicates': { type: 'boolean', default: false },
+      backup: { type: 'string' },
       help: { type: 'boolean', short: 'h', default: false },
       version: { type: 'boolean', short: 'v', default: false },
     },
@@ -456,8 +535,13 @@ async function main() {
   }
 
   const command = positionals[0] || 'install';
-  if (!['install', 'uninstall', 'status', 'list'].includes(command)) {
+  if (!['install', 'uninstall', 'status', 'list', 'rules'].includes(command)) {
     throw new Error(`未知指令 "${command}"，請執行 troy-mode --help 查看用法。`);
+  }
+
+  if (command === 'rules') {
+    await runRulesCommand(positionals[1], values);
+    return;
   }
 
   if (!VALID_SCOPES.includes(values.scope)) {

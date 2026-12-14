@@ -370,6 +370,26 @@ try {
   fail(`CLI/handoff smoke test failed: ${err.message}`);
 }
 
+// 6. rules/zh-TW.md 單一來源：troy-unslop 內的獨立副本必須與之位元組相同，並跑 rules 資料保護回歸測試
+const rulesSrc = path.join(ROOT, 'rules', 'zh-TW.md');
+const rulesCopy = path.join(ROOT, 'skills', 'troy-unslop', 'assets', 'zh-TW.md');
+if (!fs.existsSync(rulesSrc)) {
+  fail('Missing rules/zh-TW.md');
+} else if (!fs.existsSync(rulesCopy) || !fs.readFileSync(rulesSrc).equals(fs.readFileSync(rulesCopy))) {
+  fail('skills/troy-unslop/assets/zh-TW.md is out of sync with rules/zh-TW.md (run: npm run sync:rules)');
+}
+if (pkg && !['lib/', 'rules/'].every((f) => (pkg.files || []).includes(f))) {
+  fail('package.json "files" must include lib/ and rules/ (rules command needs them at runtime)');
+}
+try {
+  execFileSync(process.execPath, ['--test', path.join(ROOT, 'scripts', 'test-rules.mjs')], {
+    stdio: 'pipe',
+    encoding: 'utf8',
+  });
+} catch (err) {
+  fail(`rules regression tests failed:\n${(err.stdout || '') + (err.stderr || '')}`);
+}
+
 if (errors.length > 0) {
   console.error(`Validation failed (${errors.length} issues):`);
   for (const e of errors) {
