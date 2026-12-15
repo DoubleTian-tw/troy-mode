@@ -25,6 +25,12 @@ skills/<skill-name>/
    - 互動引導與研究類（`troy-grilling`, `troy-research`, `troy-teach-me`）保留自動觸發，並須在 `description` 寫明清楚的觸發時機與關鍵詞。
 3. **Codex Metadata**：每個 Skill 皆須補齊 `agents/openai.yaml`（含 `display_name`、`short_description`、`default_prompt`）。
 
+### 台灣用語詞表（`rules/zh-TW.md`）
+
+- `rules/zh-TW.md` 是台灣繁中用語詞表的唯一來源，`troy-mode rules` 指令（實作在 `lib/rules-sync.mjs`）把它同步到各 Agent 的全域規則檔。
+- `skills/troy-unslop/assets/zh-TW.md` 是為了讓單獨安裝的 `troy-unslop` 也能讀到詞表而保留的同步副本。改詞表只改 `rules/zh-TW.md`，再跑 `npm run sync:rules`；`npm run validate` 會檢查兩份位元組相同。
+- 測試與驗證一律使用暫存目錄與假 `HOME`，**嚴禁**對本機真實的 `~/.claude/CLAUDE.md`、`~/.codex/AGENTS.md`、`~/.gemini/GEMINI.md` 執行 `rules ... --apply`。
+
 ## 3. 可移植性與降級邊界
 
 - **禁止硬編碼本機路徑或私人資訊**：`skills/`、`bin/`、`scripts/` 內嚴禁出現本機使用者絕對路徑（如 `/Users/<user>`、`/home/<user>`）、個人帳號資訊或特定私人專案的內部路徑。

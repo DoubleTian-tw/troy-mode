@@ -1,10 +1,14 @@
 #!/usr/bin/env node
 
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -193,12 +197,66 @@ try {
     fs.mkdirSync(fakeHome, { recursive: true });
     fs.mkdirSync(fakeProj, { recursive: true });
 
-    const env = { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome };
-    execFileSync(process.execPath, [cliPath, 'install', '--scope', 'global', '-y'], {
+    const env = { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome, TROY_MODE_OFFLINE: '1' };
+    execFileSync(
+      process.execPath,
+      [cliPath, 'install', '--scope', 'global', '--agents', 'claude,codex', '--skills', 'troy-how,troy-why', '-y'],
+      { env, stdio: 'pipe' }
+    );
+    const stateFile = path.join(fakeHome, '.agents', '.troy-mode-state.json');
+    if (!fs.existsSync(stateFile)) {
+      throw new Error('Missing .troy-mode-state.json after install');
+    }
+    const checkOffline = JSON.parse(
+      execFileSync(process.execPath, [cliPath, 'check', '--scope', 'global', '--json'], {
+        env,
+        encoding: 'utf8',
+      })
+    );
+    if (!checkOffline.installed || checkOffline.skillsCount !== 2 || checkOffline.agents.join(',') !== 'claude,codex') {
+      throw new Error(`Unexpected offline check result: ${JSON.stringify(checkOffline)}`);
+    }
+
+    // Verify online check against a local mock registry
+    const mockServer = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ version: '9.9.9' }));
+    });
+    await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = mockServer.address().port;
+      const onlineEnv = {
+        ...process.env,
+        HOME: fakeHome,
+        USERPROFILE: fakeHome,
+        TROY_MODE_REGISTRY_URL: `http://127.0.0.1:${port}/latest`,
+      };
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [cliPath, 'check', '--scope', 'global', '--json'],
+        { env: onlineEnv, encoding: 'utf8' }
+      );
+      const checkOnline = JSON.parse(stdout);
+      if (!checkOnline.updateAvailable || checkOnline.latestVersion !== '9.9.9') {
+        throw new Error(`Expected updateAvailable=true from mock registry, got: ${JSON.stringify(checkOnline)}`);
+      }
+    } finally {
+      mockServer.close();
+    }
+
+    // Verify update preserves custom agents/skills selection
+    execFileSync(process.execPath, [cliPath, 'update', '--scope', 'global', '--offline'], {
       env,
       stdio: 'pipe',
     });
-    execFileSync(process.execPath, [cliPath, 'status', '--scope', 'global'], {
+    if (fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'troy-mode'))) {
+      throw new Error('update unexpectedly installed unselected skill');
+    }
+    if (fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'skills', 'troy-how'))) {
+      throw new Error('update unexpectedly installed into unselected agent');
+    }
+
+    execFileSync(process.execPath, [cliPath, 'status', '--scope', 'global', '--offline'], {
       env,
       stdio: 'pipe',
     });
@@ -206,6 +264,9 @@ try {
       env,
       stdio: 'pipe',
     });
+    if (fs.existsSync(stateFile)) {
+      throw new Error('.troy-mode-state.json was not cleaned up after uninstall');
+    }
 
     execFileSync(
       process.execPath,
@@ -368,6 +429,26 @@ try {
   }
 } catch (err) {
   fail(`CLI/handoff smoke test failed: ${err.message}`);
+}
+
+// 6. rules/zh-TW.md 單一來源：troy-unslop 內的獨立副本必須與之位元組相同，並跑 rules 資料保護回歸測試
+const rulesSrc = path.join(ROOT, 'rules', 'zh-TW.md');
+const rulesCopy = path.join(ROOT, 'skills', 'troy-unslop', 'assets', 'zh-TW.md');
+if (!fs.existsSync(rulesSrc)) {
+  fail('Missing rules/zh-TW.md');
+} else if (!fs.existsSync(rulesCopy) || !fs.readFileSync(rulesSrc).equals(fs.readFileSync(rulesCopy))) {
+  fail('skills/troy-unslop/assets/zh-TW.md is out of sync with rules/zh-TW.md (run: npm run sync:rules)');
+}
+if (pkg && !['lib/', 'rules/'].every((f) => (pkg.files || []).includes(f))) {
+  fail('package.json "files" must include lib/ and rules/ (rules command needs them at runtime)');
+}
+try {
+  execFileSync(process.execPath, ['--test', path.join(ROOT, 'scripts', 'test-rules.mjs')], {
+    stdio: 'pipe',
+    encoding: 'utf8',
+  });
+} catch (err) {
+  fail(`rules regression tests failed:\n${(err.stdout || '') + (err.stderr || '')}`);
 }
 
 if (errors.length > 0) {
