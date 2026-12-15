@@ -1,6 +1,6 @@
 {
   "name": "troy-mode",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Cross-project AI Agent workflow playbook and skills toolkit for Claude Code, Codex, and Gemini / Antigravity.",
   "type": "module",
   "bin": {
@@ -10,7 +10,8 @@
     "validate": "node scripts/validate.mjs",
     "test": "node scripts/validate.mjs",
     "sync:rules": "node scripts/sync-rules.mjs",
-    "test:rules": "node --test scripts/test-rules.mjs"
+    "test:rules": "node --test scripts/test-rules.mjs",
+    "test:wizard": "node --test scripts/test-install-wizard.mjs"
   },
   "license": "MIT",
   "author": {
