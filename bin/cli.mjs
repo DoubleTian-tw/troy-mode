@@ -6,6 +6,8 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { formatInstallSummary, runInstallWizard } from '../lib/install-wizard.mjs';
+import { dirsEqual, lstatSafe, statusOf, symlinkTargetMatches } from '../lib/install-plan.mjs';
 import { cleanupTempFiles, COMMANDS as RULES_COMMANDS, runRules } from '../lib/rules-sync.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -78,7 +80,7 @@ function printHelp(pkg) {
   troy-mode [command] [options]
 
 指令：
-  install     安裝 troy-* skills 到本機或專案（預設指令）
+  install     安裝 troy-* skills 到本機或專案（預設指令；在終端機直接執行會開啟互動選單）
   update      依上次安裝紀錄（scope/mode/agents/skills）升級至最新版
   check       檢查本機已安裝版本與 npm 最新版差異
   uninstall   安全移除由本套件管理的 troy-* skills
@@ -95,7 +97,8 @@ function printHelp(pkg) {
   --offline                  略過 npm registry 線上版本檢查
   --json                     以 JSON 格式輸出（支援 check）
   --dry-run                  僅預覽將執行的動作，不實際寫入檔案
-  -y, --yes                  跳過互動確認，直接依預設／參數執行
+  -y, --yes                  跳過互動選單與確認，直接依預設／參數執行
+                             （指定 --agents 時同樣不開選單）
   -h, --help                 顯示說明
   -v, --version              顯示版本
 
@@ -118,8 +121,13 @@ rules 指令：
             claude=$CLAUDE_CONFIG_DIR/CLAUDE.md（否則 ~/.claude/CLAUDE.md）、
             agy=~/.gemini/GEMINI.md
 
+互動選單（終端機中執行 troy-mode 或 troy-mode install）：
+  依序選工具、技能、範圍，最後確認真實寫入位置；↑↓ 移動、空白鍵切換、Enter 確認、
+  ← 上一步、Esc 取消。取消不會寫入；搭配 --dry-run 只預覽。
+
 範例：
-  npx troy-mode
+  npx troy-mode                                     # 開啟互動選單
+  npx troy-mode --dry-run                           # 互動選單，只預覽不寫入
   npx troy-mode install --scope project --agents claude,codex -y
   npx troy-mode install --mode link -y
   npx troy-mode@latest check
@@ -128,22 +136,6 @@ rules 指令：
   npx troy-mode uninstall --scope global -y
   npx troy-mode rules install                       # 預覽全部目標，不寫入
   npx troy-mode rules install --target claude --apply`);
-}
-
-function lstatSafe(targetPath) {
-  try {
-    return fs.lstatSync(targetPath);
-  } catch {
-    return null;
-  }
-}
-
-function symlinkTargetMatches(linkPath, expectedTarget) {
-  const stat = lstatSafe(linkPath);
-  if (!stat || !stat.isSymbolicLink()) return false;
-  const rawTarget = fs.readlinkSync(linkPath);
-  const resolved = path.resolve(path.dirname(linkPath), rawTarget);
-  return resolved === path.resolve(expectedTarget);
 }
 
 function copyDirClean(src, dest) {
@@ -239,7 +231,6 @@ function readInstalledState(scope) {
 function writeInstalledState(opts, targetSkills, pkg) {
   if (opts.dryRun) return;
   const statePath = getStateFilePath(opts.scope);
-  fs.mkdirSync(path.dirname(statePath), { recursive: true });
   const payload = {
     schemaVersion: 1,
     version: pkg.version,
@@ -250,6 +241,17 @@ function writeInstalledState(opts, targetSkills, pkg) {
     skills: [...targetSkills],
     updatedAt: new Date().toISOString(),
   };
+  if (opts.skipIdentical && fs.existsSync(statePath)) {
+    // 互動流程重跑時，若紀錄內容沒變就不重寫（只有 updatedAt 不同不算變動）
+    try {
+      const { updatedAt: _prev, ...previous } = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      const { updatedAt: _next, ...next } = payload;
+      if (JSON.stringify(previous) === JSON.stringify(next)) return;
+    } catch {
+      // 紀錄損毀就照常覆寫
+    }
+  }
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
   fs.writeFileSync(statePath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
 }
 
@@ -302,7 +304,7 @@ async function fetchLatestNpmVersion(offline = false) {
   }
 }
 
-function prepareCanonicalSkill(skillName, canonicalDir, { mode, force, dryRun }) {
+function prepareCanonicalSkill(skillName, canonicalDir, { mode, force, dryRun, skipIdentical }) {
   const srcDir = path.join(SKILLS_SRC, skillName);
   const destDir = path.join(canonicalDir, skillName);
   const existing = lstatSafe(destDir);
@@ -327,10 +329,13 @@ function prepareCanonicalSkill(skillName, canonicalDir, { mode, force, dryRun })
       fs.mkdirSync(canonicalDir, { recursive: true });
       createDirSymlink(srcDir, destDir);
     }
-    return { action: 'linked', path: destDir, target: srcDir };
+    return { action: 'linked', path: destDir, target: srcDir, existed: Boolean(existing) };
   }
 
   // mode === 'copy'
+  if (skipIdentical && existing && existing.isDirectory() && dirsEqual(srcDir, destDir)) {
+    return { action: 'unchanged', path: destDir };
+  }
   if (existing) {
     if (existing.isSymbolicLink()) {
       if (!force) {
@@ -351,7 +356,7 @@ function prepareCanonicalSkill(skillName, canonicalDir, { mode, force, dryRun })
   if (!dryRun) {
     copyDirClean(srcDir, destDir);
   }
-  return { action: existing ? 'updated' : 'copied', path: destDir };
+  return { action: existing ? 'updated' : 'copied', path: destDir, existed: Boolean(existing) };
 }
 
 function linkAgentSkill(skillName, canonicalDir, agentDir, { force, dryRun }) {
@@ -383,39 +388,140 @@ function linkAgentSkill(skillName, canonicalDir, agentDir, { force, dryRun }) {
     } catch (err) {
       if (process.platform === 'win32') {
         copyDirClean(canonicalSkillDir, linkPath);
-        return { action: 'copied-fallback', path: linkPath };
+        return { action: 'copied-fallback', path: linkPath, existed: Boolean(existing) };
       }
       throw err;
     }
   }
-  return { action: 'linked', path: linkPath, target: canonicalSkillDir };
+  return { action: 'linked', path: linkPath, target: canonicalSkillDir, existed: Boolean(existing) };
 }
 
-async function promptSelectionIfInteractive(opts, availableSkills) {
-  const shouldPrompt =
-    !opts.yes &&
-    !opts.agentsExplicit &&
-    process.stdin.isTTY &&
-    process.stdout.isTTY;
+function shouldRunWizard(opts) {
+  // 與舊行為一致：-y 或明確指定 --agents 視為腳本用法，不開選單；非 TTY 也不開
+  return !opts.yes && !opts.agentsExplicit && Boolean(process.stdin.isTTY && process.stdout.isTTY);
+}
 
-  if (!shouldPrompt) return opts;
+function describeScope(scope, cwd = process.cwd(), homeDir = os.homedir()) {
+  const paths = resolvePaths(scope, cwd, homeDir);
+  if (scope === 'global') {
+    return { ...paths, root: homeDir, label: '全域', hint: '所有專案都能用' };
+  }
+  const sameAsHome = fs.existsSync(cwd) && fs.existsSync(homeDir) && fs.realpathSync(cwd) === fs.realpathSync(homeDir);
+  return {
+    ...paths,
+    root: cwd,
+    label: '目前專案',
+    hint: '只裝在目前所在的資料夾',
+    warning: sameAsHome ? '目前所在的資料夾就是你的家目錄，「目前專案」會寫到跟全域相同的位置。' : '',
+  };
+}
 
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    console.log(`將安裝 ${availableSkills.length} 個 troy-* skills（scope: ${opts.scope}, mode: ${opts.mode}）`);
-    const agentAnswer = await rl.question(
-      `選擇目標 Agent（逗號分隔，直接按 Enter 全選 [${SUPPORTED_AGENTS.join(',')}]）：`
-    );
-    const chosenAgents = agentAnswer.trim() ? parseCsvList(agentAnswer) : SUPPORTED_AGENTS;
-    for (const a of chosenAgents) {
-      if (!SUPPORTED_AGENTS.includes(a)) {
-        throw new Error(`不支援的 agent: ${a}（可選：${SUPPORTED_AGENTS.join(', ')}）`);
+/**
+ * 依目前選擇列出每個項目的狀態（新增／更新／相同／衝突），不寫入任何檔案。
+ * 直接重用實際安裝的函式並強制 dryRun，所以預覽與實際結果一致。
+ */
+function planInstall(opts, { scope, agents, skills }) {
+  return applyInstall(
+    { ...opts, scope, agents, dryRun: true, skipIdentical: true, reportBlocked: true },
+    skills
+  );
+}
+
+function applyInstall(opts, targetSkills, onRecord) {
+  const { canonicalDir, agentDirs } = resolvePaths(opts.scope);
+  const records = [];
+  const emit = (record) => {
+    records.push(record);
+    if (onRecord) onRecord(record);
+  };
+
+  for (const skill of targetSkills) {
+    const res = prepareCanonicalSkill(skill, canonicalDir, opts);
+    emit({ ...res, kind: 'canonical', skill });
+    if (res.action === 'skipped') {
+      if (opts.reportBlocked) {
+        for (const agent of opts.agents) {
+          emit({
+            kind: 'agent',
+            agent,
+            skill,
+            action: 'skipped',
+            reason: '共用層有衝突，這個連結沒有建立',
+            path: path.join(agentDirs[agent], skill),
+          });
+        }
       }
+      continue;
     }
-    opts.agents = chosenAgents;
-    return opts;
-  } finally {
-    rl.close();
+
+    for (const agent of opts.agents) {
+      const linkRes = linkAgentSkill(skill, canonicalDir, agentDirs[agent], opts);
+      emit({ ...linkRes, kind: 'agent', agent, skill });
+    }
+  }
+  return records;
+}
+
+function logInstallRecord(record, prefix) {
+  if (record.kind === 'canonical') {
+    if (record.action === 'skipped') {
+      console.log(`${prefix}[skip] canonical ${record.skill}: ${record.reason}`);
+    } else {
+      console.log(`${prefix}[${record.action}] ${record.path}`);
+    }
+  } else if (record.action === 'skipped') {
+    console.log(`${prefix}  [skip] ${record.agent}: ${record.reason}`);
+  } else {
+    console.log(`${prefix}  [${record.action}] ${record.agent} -> ${record.path}`);
+  }
+}
+
+async function runInstallInteractive(opts, availableSkills, targetSkills, pkg) {
+  const cwd = process.cwd();
+  const homeDir = os.homedir();
+  const result = await runInstallWizard({
+    input: process.stdin,
+    output: process.stdout,
+    env: process.env,
+    agents: SUPPORTED_AGENTS,
+    skills: availableSkills,
+    initial: { agents: opts.agents, skills: targetSkills, scope: opts.scope },
+    mode: opts.mode,
+    dryRun: opts.dryRun,
+    describeSkill: (skill) => readSkillSummary(skill),
+    scopeInfo: (scope) => describeScope(scope, cwd, homeDir),
+    planFor: (selection) => planInstall(opts, selection),
+  });
+
+  if (result.status === 'cancelled') {
+    console.log('已取消，沒有寫入任何檔案。');
+    return;
+  }
+
+  const chosen = {
+    ...opts,
+    scope: result.scope,
+    agents: result.agents,
+    skills: result.skills,
+    skillsExplicit: result.skills.length !== availableSkills.length,
+    skipIdentical: true,
+    reportBlocked: true,
+  };
+  const records = opts.dryRun ? result.records : applyInstall(chosen, result.skills);
+
+  // 只有衝突、完全沒有可安裝項目時不建立安裝紀錄；內容相同時 writeInstalledState 會自行略過重寫
+  const touched = records.some((record) => ['new', 'update', 'same'].includes(statusOf(record)));
+  if (!opts.dryRun && touched) writeInstalledState(chosen, result.skills, pkg);
+
+  console.log('');
+  for (const line of formatInstallSummary({
+    records,
+    dryRun: opts.dryRun,
+    agents: result.agents,
+    scopeInfo: describeScope(result.scope, cwd, homeDir),
+    mode: opts.mode,
+  })) {
+    console.log(line);
   }
 }
 
@@ -429,9 +535,12 @@ async function runInstall(opts, pkg) {
     }
   }
 
-  await promptSelectionIfInteractive(opts, targetSkills);
+  if (shouldRunWizard(opts)) {
+    await runInstallInteractive(opts, availableSkills, targetSkills, pkg);
+    return;
+  }
 
-  const { canonicalDir, agentDirs } = resolvePaths(opts.scope);
+  const { canonicalDir } = resolvePaths(opts.scope);
   const prefix = opts.dryRun ? '[dry-run] ' : '';
 
   console.log(`\n${prefix}troy-mode v${pkg.version} — 安裝開始`);
@@ -441,27 +550,8 @@ async function runInstall(opts, pkg) {
   console.log(`- Agents: ${opts.agents.join(', ')}`);
   console.log(`- Skills (${targetSkills.length}): ${targetSkills.join(', ')}\n`);
 
-  let skippedCount = 0;
-
-  for (const skill of targetSkills) {
-    const res = prepareCanonicalSkill(skill, canonicalDir, opts);
-    if (res.action === 'skipped') {
-      skippedCount += 1;
-      console.log(`${prefix}[skip] canonical ${skill}: ${res.reason}`);
-      continue;
-    }
-    console.log(`${prefix}[${res.action}] ${res.path}`);
-
-    for (const agent of opts.agents) {
-      const linkRes = linkAgentSkill(skill, canonicalDir, agentDirs[agent], opts);
-      if (linkRes.action === 'skipped') {
-        skippedCount += 1;
-        console.log(`${prefix}  [skip] ${agent}: ${linkRes.reason}`);
-      } else {
-        console.log(`${prefix}  [${linkRes.action}] ${agent} -> ${linkRes.path}`);
-      }
-    }
-  }
+  const records = applyInstall(opts, targetSkills, (record) => logInstallRecord(record, prefix));
+  const skippedCount = records.filter((record) => record.action === 'skipped').length;
 
   writeInstalledState(opts, targetSkills, pkg);
 

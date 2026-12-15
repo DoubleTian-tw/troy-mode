@@ -4,11 +4,13 @@ Troy Mode 是一組給 **Claude Code、Codex 和 Gemini／Antigravity** 使用�
 
 ## 快速開始
 
-在終端機執行，依提示選擇你使用的工具。
+在終端機執行，會開啟互動選單。
 
 ```bash
 npx troy-mode
 ```
+
+選單分四步：選工具、選技能、選安裝範圍（全域或目前專案），最後確認實際會寫入的位置與各工具的項目數。工具和技能預設全選；用 ↑↓ 移動、空白鍵切換、Enter 確認、← 回上一步、Esc 取消。內容相同的項目會略過，遇到你自己的同名資料夾會列為衝突並保留原樣。取消不會寫入任何檔案；想先看會發生什麼，加上 `--dry-run`。
 
 安裝後，在助理的新對話開啟 `troy-mode`，例如用 `/troy-mode` 或 `$troy-mode`。接著試著問：
 
@@ -85,7 +87,8 @@ npx troy-mode rules install --target codex --apply
 - `--force`：遇到同名非 symlink 目錄時先備份再覆蓋
 - `--offline`：略過 npm 線上版本檢查
 - `--json`：以 JSON 格式輸出 `check` 結果
-- `--dry-run`：只預覽動作，不寫入檔案
+- `--dry-run`：只預覽動作，不寫入檔案（互動選單也適用）
+- `-y`：跳過互動選單，直接依參數安裝（指定 `--agents` 時也不開選單）
 
 </details>
 
@@ -150,6 +153,7 @@ npx troy-mode rules install --target codex --apply
 ```bash
 node bin/cli.mjs install --mode link --force -y
 npm run validate
+npm run test:wizard    # 互動選單的自動化測試
 ```
 
 修改 `rules/zh-TW.md` 後，先執行 `npm run sync:rules`，再執行驗證。維護規範見 [AGENTS.md](./AGENTS.md)。
